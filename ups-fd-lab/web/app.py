@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import socket
@@ -74,21 +75,57 @@ def _open_connection(device_id: str, timeout: float = 3.0) -> socket.socket:
 # ---------------------------------------------------------------------------
 # 控制 FIFO
 # ---------------------------------------------------------------------------
+def send_control_line(obj: dict) -> None:
+    """向控制 FIFO 写一条 JSON 指令（writer fd 只在写入瞬间存在，用完即关）。
+
+    接收进程在每个 writer 关闭后会读到 EOF 并短暂重开读端；跨容器共享卷上
+    偶发的 ENXIO/ENOENT 属于这个重开窗口，做几次短重试而不是直接把失败抛给页面。
+    """
+    payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode()
+    last_err: OSError | None = None
+    for attempt in range(6):
+        try:
+            if not os.path.exists(FIFO_PATH):
+                os.makedirs(os.path.dirname(FIFO_PATH), exist_ok=True)
+                try:
+                    os.mkfifo(FIFO_PATH)
+                except FileExistsError:
+                    pass
+            # O_NONBLOCK 打开：若接收进程没在读端会立刻 ENXIO
+            fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return
+        except OSError as e:
+            last_err = e
+            if e.errno in (errno.ENXIO, errno.ENOENT, errno.EAGAIN) and attempt < 5:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
+
 def send_control(action: str) -> dict:
     """向接收进程发一条控制指令（FIFO 只在写入瞬间占用一个 fd）。"""
-    payload = json.dumps({"action": action, "ts": int(time.time() * 1000)}) + "\n"
-    if not os.path.exists(FIFO_PATH):
-        os.makedirs(os.path.dirname(FIFO_PATH), exist_ok=True)
-        os.mkfifo(FIFO_PATH)
-    # O_NONBLOCK 打开：若接收进程没在读端会立刻 ENXIO，直接报错给页面
-    fd = os.open(FIFO_PATH, os.O_WRONLY | os.O_NONBLOCK)
-    try:
-        os.write(fd, payload.encode())
-    finally:
-        os.close(fd)
+    send_control_line({"action": action, "ts": int(time.time() * 1000)})
     # 给接收进程一点处理时间，再读最新状态
     time.sleep(0.15)
     return read_status()
+
+
+def wait_reconcile(req_id: str, timeout: float = 5.0) -> dict | None:
+    """轮询 status.json，取回来接收进程为本次 req_id 生成的对账快照。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st = read_status()
+        snap = st.get("reconcile") if isinstance(st, dict) else None
+        if isinstance(snap, dict) and snap.get("req_id") == req_id:
+            return snap
+        time.sleep(0.05)
+    return None
 
 
 def read_status() -> dict:
@@ -247,6 +284,57 @@ def api_diag(action):
     except OSError as e:
         return jsonify({"ok": False, "error": f"控制通道失败: {e}"}), 502
     return jsonify({"ok": True, "status": status})
+
+
+# ---------------------------------------------------------------------------
+# fd 对账：页面“对账”按钮的后端。
+# 网页容器看不到接收进程的 /proc，因此通过控制 FIFO 请接收进程自己扫描，
+# 快照随 status.json 回来并按 req_id 关联；网页只负责重试与透传，绝不自行
+# 拼接不同时点的 fd 编号与账本。
+# ---------------------------------------------------------------------------
+@app.post("/api/reconcile")
+def api_reconcile():
+    body = request.json or {}
+    try:
+        max_tries = max(1, min(int(body.get("tries", 4)), 8))
+    except (TypeError, ValueError):
+        max_tries = 4
+
+    last_snap = None
+    for attempt in range(1, max_tries + 1):
+        req_id = f"web-{uuid.uuid4().hex[:12]}"
+        try:
+            send_control_line({
+                "action": "reconcile",
+                "req_id": req_id,
+                "ts": int(time.time() * 1000),
+            })
+        except OSError as e:
+            return jsonify({"ok": False, "retry": True, "attempts": attempt,
+                            "error": f"控制通道不可用（FIFO 写入失败）: {e}"}), 502
+
+        snap = wait_reconcile(req_id, timeout=5.0)
+        last_snap = snap
+        if snap is not None and snap.get("consistent"):
+            return jsonify({"ok": True, "reconcile": snap, "attempts": attempt})
+
+        # 快照缺失或一致性闸门未过（扫描期间编号在复用/账本对不上）：
+        # 换一个新 req_id 取新时点快照，而不是把旧编号归属硬凑成结论。
+        if attempt < max_tries:
+            time.sleep(0.15)
+
+    reason = None
+    if last_snap is not None:
+        reason = ",".join(last_snap.get("reasons") or []) or "unknown"
+    return jsonify({
+        "ok": False,
+        "retry": True,
+        "attempts": max_tries,
+        "error": "多次对账都未取得同一时点的一致快照（设备重连/诊断开关可能正使 fd 编号快速复用），"
+                 "请稍后点击「重新对账」重试",
+        "inconsistent_reasons": reason,
+        "reconcile": last_snap,
+    }), 409
 
 
 # ---------------------------------------------------------------------------

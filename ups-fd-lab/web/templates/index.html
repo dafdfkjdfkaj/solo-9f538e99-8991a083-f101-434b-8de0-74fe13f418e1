@@ -45,6 +45,44 @@
   .attempts { margin: 4px 0 0; padding-left: 18px; font-size: 12px; color: #57606a; }
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
   label { font-size: 12.5px; color: #57606a; }
+  /* ---- fd 对账 ---- */
+  .rec-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 6px; }
+  .rec-chip { border: 1px solid var(--bd); border-radius: 7px; padding: 6px 12px;
+              font-size: 12.5px; background: #f6f8fa; color: #57606a; white-space: nowrap; }
+  .rec-chip b { font-size: 16px; color: #1f2328; margin-left: 4px; }
+  .rec-chip.bad { border-color: #f0b3ae; background: #ffebe9; }
+  .rec-chip.bad b { color: var(--err); }
+  .rec-chip.good { border-color: #aee3bd; background: #dafbe1; }
+  .rec-chip.good b { color: var(--ok); }
+  .rec-banner { border-radius: 7px; padding: 9px 12px; font-size: 13px; margin: 8px 0;
+                display: none; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .rec-banner.show { display: flex; }
+  .rec-banner.err { background: #ffebe9; border: 1px solid #f0b3ae; color: #82071e; }
+  .rec-banner.warn { background: #fff8c5; border: 1px solid #eac964; color: #7d4e00; }
+  .rec-banner.ok { background: #dafbe1; border: 1px solid #aee3bd; color: #0a5320; }
+  #rec-table-wrap { margin-top: 8px; max-height: 520px; overflow: auto;
+                    border: 1px solid var(--bd); border-radius: 8px; }
+  #rec-table { font-size: 12.5px; }
+  #rec-table th { position: sticky; top: 0; background: #f6f8fa; z-index: 1; }
+  #rec-table td { vertical-align: top; }
+  .fd-num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700;
+            text-align: center; color: #0969da; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+          word-break: break-all; color: #333c47; }
+  td.inode { font-family: ui-monospace, monospace; font-size: 11.5px; color: #6e7781; }
+  tr.rec-unregistered { background: #fff8c5; }
+  tr.rec-unregistered td { border-bottom-color: #f0e2a8; }
+  tr.rec-reused { background: #ffebe9; }
+  tr.rec-reused td { border-bottom-color: #f0b3ae; }
+  tr.rec-registered:hover { background: #f6f8fa; }
+  .kind-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px;
+              font-size: 11px; font-weight: 600; background: #ddf4ff; color: #0550ae;
+              vertical-align: middle; }
+  .rec-note { margin-top: 3px; font-size: 11.5px; color: #7d4e00; line-height: 1.5; }
+  tr.rec-reused .rec-note { color: #82071e; }
+  .rec-foot { margin-top: 8px; font-size: 12px; color: #6e7781; line-height: 1.7; }
+  .rec-eq { font-family: ui-monospace, monospace; background: #f6f8fa; border: 1px solid var(--bd);
+            border-radius: 6px; padding: 6px 10px; display: inline-block; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -82,6 +120,38 @@
       <button class="danger" onclick="diag('close')">关闭 1 个诊断文件</button>
     </div>
     <div id="diag-msg" class="muted"></div>
+  </section>
+
+  <section class="card full" id="reconcile-card">
+    <h2>fd 对账 · 实际描述符 / 内核指向 / 接收端登记用途（同一时点快照）</h2>
+    <p class="muted">
+      值班员排查“谁占着描述符”：点击对账后，由<b>接收进程自己</b>逐编号扫描
+      <code>/proc/self/fd</code>（不新开 fd，<b>24/24 满额也能清点</b>），把每个实际 fd 的
+      <b>编号、内核指向、inode</b> 与接收端账本按 <code>(fd, inode)</code> 身份逐项比对：
+      对得上显示登记用途；对不上但编号在账本出现过 → 标记<b>同号复用</b>且不沿用旧用途；
+      账本查无此项 → 标为<b>未登记项</b>（含自带样例 <code>diag-orphan-unregistered.log</code>）。
+      清单行数、实测总数、账本总数取自同一次快照；扫描期间编号若在复用导致两遍结果不一致，
+      会提示重试，绝不把新句柄归到旧对象名下。
+    </p>
+    <div class="row">
+      <button class="primary" id="btn-reconcile" onclick="runReconcile()">开始对账</button>
+      <span id="rec-hint" class="muted">尚未对账。建议先把 fd 占满（开设备 + 诊断文件），再点本按钮验证满额对账。</span>
+    </div>
+    <div id="rec-banner" class="rec-banner"></div>
+    <div id="rec-summary" class="rec-chips" style="display:none"></div>
+    <div id="rec-table-wrap" style="display:none">
+      <table id="rec-table">
+        <thead><tr>
+          <th style="width:56px">fd 编号</th>
+          <th style="width:30%">内核指向（/proc/self/fd →）</th>
+          <th style="width:90px">inode</th>
+          <th>接收端登记的用途</th>
+          <th style="width:150px">比对结果</th>
+        </tr></thead>
+        <tbody id="rec-body"></tbody>
+      </table>
+    </div>
+    <div id="rec-foot" class="rec-foot" style="display:none"></div>
   </section>
 
   <section class="card full">
@@ -139,6 +209,15 @@ async function api(path, opts = {}) {
   return r.json();
 }
 function pill(v) { return `<span class="pill ${v}">${v}</span>`; }
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+}
+const KIND_LABEL = {
+  stdio: "标准流", epoll: "事件循环", listen: "监听套接字",
+  control_fifo: "控制FIFO", status_file: "状态文件", reserve: "预留fd",
+  device_conn: "设备连接", diag_file: "诊断文件"
+};
 
 async function refresh() {
   try {
@@ -235,6 +314,134 @@ async function startProbe() {
   log(`探针已发起（${body.mode}，限时 ${body.timeout}s）`);
   refresh();
 }
+
+// ---------------------------------------------------------------------------
+// fd 对账
+// ---------------------------------------------------------------------------
+let recBusy = false;
+function recBanner(kind, html) {
+  const b = $("rec-banner");
+  b.className = "rec-banner show " + kind;
+  b.innerHTML = html;
+}
+function recClearBanner() {
+  const b = $("rec-banner");
+  b.className = "rec-banner";
+  b.innerHTML = "";
+}
+function recRetryButton() {
+  return `<button class="primary" style="margin:0" onclick="runReconcile()">重试对账</button>`;
+}
+
+function renderReconcile(snap, attempts) {
+  recClearBanner();
+  $("rec-hint").textContent =
+    `快照时刻 ${new Date(snap.ts).toLocaleTimeString()} · req ${esc(snap.req_id.slice(0, 14))} · 指纹 ${esc(snap.table_fingerprint || "-")}（本表为该时点冻结结果，不随后续轮询变化）`;
+
+  const chip = (label, value, cls = "") =>
+    `<span class="rec-chip ${cls}">${label}<b>${value}</b></span>`;
+  $("rec-summary").style.display = "flex";
+  $("rec-summary").innerHTML =
+    chip("接收进程 PID", snap.pid) +
+    chip("RLIMIT 上限", snap.fd_limit) +
+    chip("实测打开总数", snap.actual_total, snap.actual_total >= snap.fd_limit ? "bad" : "") +
+    chip("账本登记总数", snap.ledger_total) +
+    chip("身份匹配", snap.registered_total, "good") +
+    chip("未登记/复用异常", snap.unregistered_total, snap.unregistered_total ? "bad" : "good") +
+    chip("一致性", snap.consistent ? "一致" : "不一致", snap.consistent ? "good" : "bad");
+
+  const body = $("rec-body");
+  body.innerHTML = snap.rows.map(r => {
+    const target = esc(r.kernel_target);
+    const inode = r.inode == null ? "-" : r.inode;
+    if (r.status === "registered") {
+      const kind = KIND_LABEL[r.kind] || r.kind || "";
+      return `<tr class="rec-registered">
+        <td class="fd-num">${r.fd}</td>
+        <td class="mono">${target}</td>
+        <td class="inode">${esc(inode)}</td>
+        <td>${esc(r.purpose)}<span class="kind-tag">${esc(kind)}</span></td>
+        <td><span class="pill ok">已登记</span></td>
+      </tr>`;
+    }
+    if (r.status === "fd_reused") {
+      return `<tr class="rec-reused">
+        <td class="fd-num">${r.fd}</td>
+        <td class="mono">${target}</td>
+        <td class="inode">${esc(inode)}</td>
+        <td><span class="muted">不按旧账归属</span><div class="rec-note">${esc(r.reuse_note || "")}</div></td>
+        <td><span class="pill error">同号复用</span></td>
+      </tr>`;
+    }
+    return `<tr class="rec-unregistered">
+      <td class="fd-num">${r.fd}</td>
+      <td class="mono">${target}</td>
+      <td class="inode">${esc(inode)}</td>
+      <td><span class="muted">账本无用途登记</span><div class="rec-note">${esc(r.note || "未登记项")}</div></td>
+      <td><span class="pill warn">未登记</span></td>
+    </tr>`;
+  }).join("");
+  $("rec-table-wrap").style.display = "block";
+
+  const c = snap.counts || {};
+  const unresolved = snap.ledger_unresolved || [];
+  const unregTargets = snap.rows.filter(r => !r.registered)
+    .map(r => `fd ${r.fd} → ${esc(r.kernel_target)}`).join("；");
+  $("rec-foot").style.display = "block";
+  $("rec-foot").innerHTML =
+    `<div class="rec-eq">同一时点恒等式：清单 ${snap.rows.length} 行 ＝ 实测总数 ${snap.actual_total}；` +
+    `实测 ${snap.actual_total} ＝ 已匹配 ${snap.registered_total} ＋ 未登记 ${snap.unregistered_total}；` +
+    `账本 ${snap.ledger_total} ＝ 已匹配 ${snap.registered_total} ＋ 账外缺失 ${unresolved.length}。` +
+    `（网页第 ${attempts || 1} 次请求取得一致快照，扫描 ${snap.scan_passes || 2} 遍）</div>` +
+    (unregTargets ? `<div style="margin-top:6px;color:var(--warn)">未登记/复用项：${unregTargets}</div>` : "") +
+    (unresolved.length ? `<div style="margin-top:6px;color:var(--err)">账本对不上的登记：${unresolved.map(u => esc(u.purpose)).join("；")}</div>` : "");
+
+  if (snap.unregistered_total > 0) {
+    recBanner("warn",
+      `对账完成且快照一致：发现 <b>${snap.unregistered_total}</b> 个实际打开但接收端未登记（或编号复用）的描述符，` +
+      `已在表中黄/红高亮，请值班员核查来源（其中应含自带样例 <code>diag-orphan-unregistered.log</code>）。`);
+  } else {
+    recBanner("ok", "对账完成：实测 fd 与接收端账本按 (fd, inode) 全部一一对应，无未登记项。");
+  }
+}
+
+async function runReconcile() {
+  if (recBusy) return;
+  recBusy = true;
+  const btn = $("btn-reconcile");
+  btn.disabled = true;
+  btn.textContent = "对账中…";
+  recClearBanner();
+  $("rec-hint").textContent = "正在请求接收进程扫描 /proc/self/fd 并做两遍一致性校验…";
+  log("发起 fd 对账（同一时点快照 + fd/inode 身份比对）");
+  try {
+    const r = await api("/api/reconcile", {
+      method: "POST",
+      body: JSON.stringify({tries: 4}),
+    });
+    if (r.ok && r.reconcile && r.reconcile.consistent) {
+      renderReconcile(r.reconcile, r.attempts);
+      const s = r.reconcile;
+      log(`对账一致：实测 ${s.actual_total}/${s.fd_limit}，账本 ${s.ledger_total}，` +
+          `匹配 ${s.registered_total}，未登记 ${s.unregistered_total}`,
+          s.unregistered_total ? "warn" : "ok");
+    } else {
+      const msg = esc(r.error || "未取得同一时点的一致对账快照");
+      recBanner("err", `⚠ ${msg} ${recRetryButton()}`);
+      $("rec-hint").textContent = "快照不一致或超时：已丢弃本次归属结果，请重试。";
+      log("对账未取得一致结果，页面提示重试（未把新句柄归到旧对象）", "err");
+    }
+  } catch (e) {
+    recBanner("err", `⚠ 对账请求失败：${esc(String(e))} ${recRetryButton()}`);
+    $("rec-hint").textContent = "对账请求失败，请确认接收进程与共享卷正常后重试。";
+    log("对账请求异常: " + e, "err");
+  } finally {
+    recBusy = false;
+    btn.disabled = false;
+    btn.textContent = "重新对账";
+  }
+}
+
 refresh();
 setInterval(refresh, 1000);
 </script>

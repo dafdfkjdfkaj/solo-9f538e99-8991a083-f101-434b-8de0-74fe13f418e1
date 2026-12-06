@@ -31,8 +31,10 @@ import resource
 import selectors
 import signal
 import socket
+import stat
 import sys
 import time
+import zlib
 
 # ---------------------------------------------------------------------------
 # 配置（环境变量覆盖，docker-compose 里也在此处集中定义）
@@ -57,6 +59,11 @@ RESERVE_REOPEN_INTERVAL = 0.2
 # 会形成无限乒乓，把 accept_failures 刷爆。
 RESERVE_HEADROOM = 2
 SELECT_TICK = 0.2            # 空闲时 select 超时，也是状态刷新节拍
+
+# 始终保留一个“真实打开但不登记进账本”的诊断文件样例：
+# 模拟外部诊断工具/上一班遗留的句柄，对账时必须在 /proc/self/fd 实测清单中
+# 出现、却在接收端账本里查无此项，用于演示并验证“未登记项”标记。
+ORPHAN_DIAG_NAME = "diag-orphan-unregistered.log"
 
 
 def log(msg: str) -> None:
@@ -86,10 +93,176 @@ class Client:
         self.inbuf = bytearray()
         self.readings = 0
         self.connected_at = time.time()
+        # 设备在 reading 帧里上报的页面侧设备号（web 生成的 dev-xxxx / probe-xxxx）；
+        # 收到首帧后回填，供对账把“fd -> 接收端登记用途 -> 页面设备”串起来。
+        self.device_id: str | None = None
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def kernel_kind(target: str, mode: int = 0) -> str:
+    """把 readlink(/proc/self/fd/N) 的内核指向归成可读类别。"""
+    if target.startswith("socket:["):
+        return "socket"
+    if target.startswith("pipe:["):
+        return "pipe"
+    if target.startswith("anon_inode:[eventpoll]"):
+        return "epoll"
+    if target.startswith("anon_inode:["):
+        return "anon_inode"
+    if mode:
+        if stat.S_ISSOCK(mode):
+            return "socket"
+        if stat.S_ISFIFO(mode):
+            return "fifo"
+        if stat.S_ISCHR(mode):
+            return "char_device"
+        if stat.S_ISBLK(mode):
+            return "block_device"
+        if stat.S_ISDIR(mode):
+            return "directory"
+        if stat.S_ISREG(mode):
+            return "file"
+    if target.startswith("/"):
+        return "file/path"
+    return "other"
+
+
+def assemble_reconcile(*, req_id: str, pid: int, fd_limit: int,
+                       scan_a: dict, scan_b: dict, ledger: list[dict],
+                       ts_ms: int | None = None) -> dict:
+    """把“两遍 fd 实测扫描 + 接收端账本”装配成同一时点的对账快照（纯函数，便于自测）。
+
+    身份原则：fd 编号可能在断开/开关文件后被内核立刻复用，因此匹配一律用
+    ``(fd 编号, 内核 inode)`` 二元组，绝不只按编号把新句柄归到旧登记对象。
+
+    一致性闸门：
+      * 两遍扫描的 fd->(inode,target) 映射必须完全相同（扫描期间表没有变化）；
+      * 账本每个登记项都必须能在实测表中找到同一 (fd,inode)；
+      * 三个计数恒等式必须成立。
+    任一不满足 -> ``consistent=False`` 并给出原因，调用方（网页）应提示重试，
+    不得把本次归属当作定论。未登记的孤儿文件是“预期发现”，不构成不一致。
+    """
+    ts_ms = now_ms() if ts_ms is None else ts_ms
+    map_a = {fd: (r["inode"], r["kernel_target"]) for fd, r in scan_a.items()}
+    map_b = {fd: (r["inode"], r["kernel_target"]) for fd, r in scan_b.items()}
+    churn = map_a != map_b
+
+    actual = scan_b  # 以最新一遍为准出清单
+    identity_index: dict[tuple[int, int], dict] = {}
+    fd_index: dict[int, list[dict]] = {}
+    for e in ledger:
+        if e.get("fd") is not None and e.get("inode") is not None:
+            identity_index[(e["fd"], e["inode"])] = e
+        if e.get("fd") is not None:
+            fd_index.setdefault(e["fd"], []).append(e)
+
+    live_keys = {(r["fd"], r["inode"]) for r in actual.values()}
+    rows: list[dict] = []
+    matched = 0
+    for fd in sorted(actual):
+        r = actual[fd]
+        key = (fd, r["inode"])
+        row = {
+            "fd": fd,
+            "kernel_target": r["kernel_target"],
+            "kernel_kind": r.get("kernel_kind") or kernel_kind(
+                r["kernel_target"], r.get("mode", 0)),
+            "inode": r["inode"],
+        }
+        e = identity_index.get(key)
+        if e is not None:
+            row.update({
+                "registered": True,
+                "match": "fd+inode",
+                "status": "registered",
+                "kind": e["kind"],
+                "purpose": e["purpose"],
+                "meta": {k: v for k, v in e.items()
+                         if k not in ("kind", "purpose", "fd", "inode")},
+            })
+            matched += 1
+            rows.append(row)
+            continue
+
+        # 编号在账本里出现过、但 inode 对不上：典型的“同号已被新句柄复用”。
+        old_entries = fd_index.get(fd, [])
+        if old_entries:
+            old = old_entries[0]
+            row.update({
+                "registered": False,
+                "match": None,
+                "status": "fd_reused",
+                "kind": None,
+                "purpose": None,
+                "reuse_note": (
+                    f"fd 编号 {fd} 曾登记给「{old.get('purpose')}」"
+                    f"（登记 inode={old.get('inode')}），但内核当前指向 inode={r['inode']}；"
+                    "编号已被新句柄复用，按身份比对不沿用旧用途，请以重试后的新快照为准"),
+            })
+        else:
+            row.update({
+                "registered": False,
+                "match": None,
+                "status": "unregistered",
+                "kind": None,
+                "purpose": None,
+                "note": "内核 fd 表中实际打开，但接收端账本无对应登记（未登记项，需值班员核查来源）",
+            })
+        rows.append(row)
+
+    unresolved: list[dict] = []
+    for e in ledger:
+        if e.get("fd") is None:
+            unresolved.append({"kind": e.get("kind"), "purpose": e.get("purpose"),
+                               "fd": None, "inode": e.get("inode"),
+                               "reason": "登记对象已无有效 fd（对象已关闭但未销账？）"})
+        elif (e["fd"], e.get("inode")) not in live_keys:
+            unresolved.append({"kind": e.get("kind"), "purpose": e.get("purpose"),
+                               "fd": e["fd"], "inode": e.get("inode"),
+                               "reason": "账本登记的 (fd,inode) 不在当前内核 fd 表中"
+                                         "（句柄已关闭/编号已复用且未销账）"})
+
+    actual_total = len(rows)
+    unregistered_total = actual_total - matched
+    ledger_total = len(ledger)
+    counts = {
+        "rows_eq_actual_total": actual_total == len(rows),
+        "actual_eq_registered_plus_unregistered":
+            actual_total == matched + unregistered_total,
+        "ledger_eq_matched_plus_unresolved":
+            ledger_total == matched + len(unresolved),
+    }
+    reasons: list[str] = []
+    if churn:
+        reasons.append("scan_table_churn")
+    if unresolved:
+        reasons.append("ledger_mismatch")
+    if not all(counts.values()):
+        reasons.append("count_mismatch")
+
+    fp_src = ",".join(f"{fd}:{r['inode']}" for fd, r in sorted(actual.items()))
+    fingerprint = f"{zlib.crc32(fp_src.encode()) & 0xffffffff:08x}"
+
+    return {
+        "req_id": req_id,
+        "ts": ts_ms,
+        "pid": pid,
+        "fd_limit": fd_limit,
+        "consistent": not reasons,
+        "reasons": reasons,
+        "scan_passes": 2,
+        "table_fingerprint": fingerprint,
+        "rows": rows,
+        "actual_total": actual_total,
+        "ledger_total": ledger_total,
+        "registered_total": matched,
+        "unregistered_total": unregistered_total,
+        "ledger_unresolved": unresolved,
+        "counts": counts,
+    }
 
 
 class Receiver:
@@ -108,6 +281,9 @@ class Receiver:
         self.backoff_until = 0.0
         self.reserve_reopen_at = 0.0
         self.status_fd: int | None = None
+        self.orphan_file = None                 # 已打开但不登记的诊断样例（仅用于对账演示）
+        self.last_diag_path: str | None = None  # 最近一次成功打开的登记诊断文件路径
+        self.last_reconcile: dict | None = None  # 最近一次对账快照（随 status.json 下发）
         # EMFILE 关闭 reserve 后置位：下一次成功 accept 的排队连接必须回 busy，
         # 即使中间发生 EAGAIN 也保持，避免腾出来的 fd 被普通连接永久吞掉
         self.pending_reject = False
@@ -117,25 +293,138 @@ class Receiver:
         self.stop = False
 
     # ----- fd 核算 ---------------------------------------------------------
-    def open_fds(self) -> int:
-        """进程当前实际打开的 fd 数（直接数 /proc/self/fd，最权威）。
+    def _fd_scan_ceiling(self) -> int:
+        """扫描上限：取当前 RLIMIT_NOFILE soft（本进程启动时已收紧到 fd_limit）。"""
+        try:
+            return int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+        except (OSError, ValueError):
+            return self.fd_limit
 
-        注意：os.listdir 打开 /proc/self/fd 目录本身会占用一个瞬时目录 fd，
-        该 fd 也会出现在枚举结果中，因此减 1 得到真实数。
-        若 fd 表已满导致连这个目录 fd 都打不开（EMFILE），退回按账本估算。
+    def scan_fd_table(self, ceiling: int | None = None) -> dict[int, dict]:
+        """逐编号读取 /proc/self/fd/N 的内核指向与 inode。
+
+        关键：只调用 readlink/stat 系统调用，**不 open 任何新 fd**，因此
+        24/24 满额（连目录 fd 都打不开）时对账仍然可以完整清点。
+        返回 {fd: {fd, kernel_target, inode, mode, kernel_kind}}；
+        未打开的编号表现为 ENOENT，直接跳过。
+        """
+        if ceiling is None:
+            ceiling = self._fd_scan_ceiling()
+        table: dict[int, dict] = {}
+        for fd in range(ceiling):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                # ENOENT = 该编号未占用；其它异常也按“无法观测”跳过该编号
+                continue
+            mode = 0
+            inode = None
+            try:
+                st = os.stat(f"/proc/self/fd/{fd}")
+                mode = st.st_mode
+                inode = st.st_ino
+            except OSError:
+                pass
+            table[fd] = {
+                "fd": fd,
+                "kernel_target": target,
+                "inode": inode,
+                "mode": mode,
+                "kernel_kind": kernel_kind(target, mode),
+            }
+        return table
+
+    def open_fds(self) -> int:
+        """进程当前实际打开的 fd 数（逐编号实测，最权威且满额可用）。
+
+        旧实现用 len(os.listdir('/proc/self/fd'))-1：listdir 打开目录会瞬时
+        占用一个 fd，需要减 1 修正；且 fd 表满时连目录 fd 都可能打不开而退回
+        账本估算（账本不含未登记孤儿，会少数）。数值扫描没有这个副作用。
         """
         try:
-            return len(os.listdir("/proc/self/fd")) - 1
-        except OSError:
-            # 账本（每个对象一个 fd）：
+            return len(self.scan_fd_table())
+        except Exception:
+            # 极端情况下退回账本估算（含未登记样例）：
             #   stdin/stdout/stderr=3, epoll=1, listen=1, FIFO=1,
-            #   status 常驻文件=1, reserve=0/1, 每设备=1, 每诊断文件=1
+            #   status 常驻文件=1, reserve=0/1, 每设备=1, 每诊断文件=1, 孤儿样例=0/1
             return (3 + 1 + 1 + 1 + 1
                     + (1 if self.reserve_fd is not None else 0)
-                    + len(self.clients) + len(self.diag_files))
+                    + len(self.clients) + len(self.diag_files)
+                    + (1 if self.orphan_file is not None else 0))
 
     def spare_slots(self) -> int:
         return max(0, self.fd_limit - self.open_fds())
+
+    # ----- 对账：账本登记项（接收端“登记了什么用途”） ----------------------
+    def build_ledger_entries(self) -> list[dict]:
+        """把接收进程自己的账本整理成带身份 (fd, inode) 的登记项列表。"""
+        entries: list[dict] = []
+
+        def add(kind: str, purpose: str, fd: int | None = None,
+                fobj=None, **meta) -> None:
+            if fd is None and fobj is not None:
+                try:
+                    fd = fobj.fileno()
+                except (OSError, ValueError):
+                    fd = None
+            inode = meta.pop("inode", None)
+            if inode is None and fd is not None:
+                try:
+                    inode = os.fstat(fd).st_ino
+                except OSError:
+                    inode = None
+            entries.append({"kind": kind, "purpose": purpose, "fd": fd,
+                            "inode": inode, **meta})
+
+        for fd, name in ((0, "标准输入 stdin"), (1, "标准输出 stdout"),
+                         (2, "标准错误 stderr")):
+            add("stdio", f"进程启动保留的标准流：{name}", fd=fd)
+
+        try:
+            epfd = self.selector.fileno()
+        except Exception:
+            epfd = None
+        add("epoll", "selectors(epoll) 事件循环 fd（主循环 select）", fd=epfd)
+
+        if self.listen_sock is not None:
+            add("listen", f"TCP 监听套接字 {HOST}:{PORT}（backlog={BACKLOG}）",
+                fobj=self.listen_sock)
+        if self.fifo_fd is not None:
+            add("control_fifo", f"控制面 named pipe 只读端：{FIFO_PATH}（网页指令通道）",
+                fd=self.fifo_fd)
+        if self.status_fd is not None:
+            add("status_file", f"状态面常驻文件句柄：{STATUS_PATH}（fd 耗尽时仍原地重写）",
+                fd=self.status_fd)
+        if self.reserve_fd is not None:
+            add("reserve", "EMFILE 预案预留 fd：/dev/null（满额时关闭腾位给排队连接发 busy）",
+                fd=self.reserve_fd)
+
+        for fd, client in self.clients.items():
+            dev = client.device_id or "设备帧未带 device 号"
+            add("device_conn",
+                f"设备长连接 #{client.idx} {dev}｜对端 {client.addr[0]}:{client.addr[1]}"
+                f"｜累计读数 {client.readings} 次",
+                fd=fd, device_id=client.device_id, client_idx=client.idx,
+                peer=f"{client.addr[0]}:{client.addr[1]}", readings=client.readings)
+
+        for i, f in enumerate(self.diag_files):
+            add("diag_file",
+                f"账本登记诊断文件 #{i + 1}：{os.path.basename(f.name)}（{f.name}）",
+                fobj=f, path=f.name, diag_index=i)
+
+        # 注意：self.orphan_file 故意不加入账本 —— 它是“已打开但未登记”的样例，
+        # 只能由实测扫描发现并在对账中标记。
+        return entries
+
+    def build_reconcile(self, req_id: str) -> dict:
+        """生成同一时点的 fd 对账快照（两遍实测 + 账本身份比对 + 一致性闸门）。"""
+        ceiling = self.fd_limit  # 与 apply_fd_limit 后的 soft 相等；满额扫描也不新开 fd
+        scan_a = self.scan_fd_table(ceiling)
+        ledger = self.build_ledger_entries()
+        scan_b = self.scan_fd_table(ceiling)
+        return assemble_reconcile(
+            req_id=req_id, pid=os.getpid(), fd_limit=self.fd_limit,
+            scan_a=scan_a, scan_b=scan_b, ledger=ledger)
 
     # ----- 预留 fd：accept 撞 EMFILE 时的“救命 fd” -------------------------
     def open_reserve(self) -> None:
@@ -164,11 +453,39 @@ class Receiver:
     def open_diag(self) -> dict:
         self.emu_file_counter += 1
         n = self.emu_file_counter
-        path = os.path.join(SHARED_DIR, "diag", f"diag-{n}.log")
+        diag_dir = os.path.join(SHARED_DIR, "diag")
+        # 全新 Docker 命名卷里 shared/diag 可能尚不存在，必须先建目录，
+        # 否则启动预开诊断文件会 FileNotFoundError（compose 首次启动踩过）。
+        os.makedirs(diag_dir, exist_ok=True)
+        path = os.path.join(diag_dir, f"diag-{n}.log")
         f = open(path, "a", buffering=1)  # 行缓冲，真实持有一个 fd
         self.diag_files.append(f)
+        self.last_diag_path = path
         log(f"诊断文件已打开: {path} (fd={f.fileno()})，当前 fd={self.open_fds()}/{self.fd_limit}")
         return {"ok": True, "path": path, "diag_open": len(self.diag_files)}
+
+    def open_orphan_sample(self) -> None:
+        """打开一个真实持有、但故意不登记进 self.diag_files 的诊断文件样例。
+
+        模拟“外部诊断程序/上一班遗留、接收端账本里没有用途记录”的句柄。
+        它真实占一个 fd（计入实测总数与预算），对账时只能被 /proc 实测发现，
+        从而让页面逐项标出“未登记项”。
+        """
+        try:
+            diag_dir = os.path.join(SHARED_DIR, "diag")
+            os.makedirs(diag_dir, exist_ok=True)
+            path = os.path.join(diag_dir, ORPHAN_DIAG_NAME)
+            f = open(path, "a", buffering=1)
+            f.write(f"# 未登记诊断样例 opened_at={time.strftime('%Y-%m-%d %H:%M:%S')} "
+                    f"pid={os.getpid()}\n")
+            f.write("# 本句柄由外部诊断流程打开，接收进程账本 diag_files 未登记；"
+                    "fd 对账应将其标为「未登记项」。\n")
+            f.flush()
+            self.orphan_file = f
+            log(f"未登记诊断样例已打开（不进接收端账本）: {path} "
+                f"(fd={f.fileno()})，当前实测 fd={self.open_fds()}/{self.fd_limit}")
+        except OSError as e:
+            log(f"未登记诊断样例打开失败（不影响主流程与其它对账）: {e}")
 
     def close_diag(self) -> dict:
         if not self.diag_files:
@@ -189,6 +506,8 @@ class Receiver:
             "spare_slots": self.spare_slots(),
             "devices": len(self.clients),
             "diag_open": len(self.diag_files),
+            "last_diag_path": self.last_diag_path,
+            "orphan_unregistered_present": self.orphan_file is not None,
             "reserve_held": self.reserve_fd is not None,
             "accept_failures": self.accept_failures,
             "busy_sent": self.busy_sent,
@@ -204,6 +523,10 @@ class Receiver:
     def write_status(self) -> None:
         # 先在没有任何临时 fd 的情况下取快照，避免状态文件自身被计入 open_fds
         snapshot = self.stats()
+        # 对账快照体积较大且只在收到对账指令后更新；随状态文件一起下发给网页，
+        # 复用启动时预开的常驻 status_fd，fd 耗尽时也能写出对账结果。
+        if self.last_reconcile is not None:
+            snapshot["reconcile"] = self.last_reconcile
         payload = json.dumps(snapshot, ensure_ascii=False).encode()
         if self.status_fd is None:
             return
@@ -268,6 +591,26 @@ class Receiver:
             self.close_diag()
         elif action == "status":
             pass
+        elif action == "reconcile":
+            req_id = str(cmd.get("req_id") or f"recv-{now_ms()}")
+            try:
+                snap = self.build_reconcile(req_id)
+                self.last_reconcile = snap
+                log(f"对账快照已生成 req={req_id} consistent={snap['consistent']} "
+                    f"实测总数={snap['actual_total']} 账本总数={snap['ledger_total']} "
+                    f"已匹配={snap['registered_total']} 未登记={snap['unregistered_total']} "
+                    f"原因={snap['reasons']}")
+            except Exception as e:  # 对账本身失败也要让网页拿到可重试的结果
+                log(f"对账生成失败: {e!r}")
+                self.last_reconcile = {
+                    "req_id": req_id, "ts": now_ms(), "pid": os.getpid(),
+                    "fd_limit": self.fd_limit, "consistent": False,
+                    "reasons": ["reconcile_error"], "error": repr(e),
+                    "rows": [], "actual_total": 0, "ledger_total": 0,
+                    "registered_total": 0, "unregistered_total": 0,
+                    "ledger_unresolved": [], "counts": {}, "scan_passes": 2,
+                    "table_fingerprint": None,
+                }
         elif action == "shutdown":
             self.stop = True
         else:
@@ -409,6 +752,8 @@ class Receiver:
                 continue
             if frame.get("type") == "reading":
                 client.readings += 1
+                if frame.get("device"):
+                    client.device_id = str(frame.get("device"))
                 ack = {
                     "type": "ack",
                     "id": frame.get("id"),
@@ -465,6 +810,9 @@ class Receiver:
                 log(f"预开诊断文件失败（fd 预算不足？）: {e}")
                 break
 
+        # 再放一个“已打开但未登记”的诊断文件样例（对账要能标出它）
+        self.open_orphan_sample()
+
         self.write_status()
         log(f"启动完成: {json.dumps(self.stats(), ensure_ascii=False)}")
         last_status_flush = time.time()
@@ -515,6 +863,12 @@ class Receiver:
                 f.close()
             except OSError:
                 pass
+        if self.orphan_file is not None:
+            try:
+                self.orphan_file.close()
+            except OSError:
+                pass
+            self.orphan_file = None
         self.close_reserve()
         if self.listen_sock:
             self.listen_sock.close()
