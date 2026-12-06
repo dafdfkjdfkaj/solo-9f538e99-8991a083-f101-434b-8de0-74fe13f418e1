@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+shared/control.fifo
+shared/status.json
+shared/diag/*.log
+.venv/
+test-results/

@@ -1,0 +1,48 @@
+services:
+  receiver:
+    build: .
+    image: ups-fd-lab:latest
+    command: ["python", "-m", "receiver.receiver"]
+    environment:
+      # 进程内部用 RLIMIT_NOFILE 压低到 24（演练用小限额，便于真实占满）
+      FD_LIMIT: "24"
+      RECV_HOST: "0.0.0.0"
+      RECV_PORT: "9000"
+      RECV_BACKLOG: "8"
+      DIAG_INIT: "4"
+      CONTROL_FIFO: "/shared/control.fifo"
+      STATUS_FILE: "/shared/status.json"
+      SHARED_DIR: "/shared"
+    volumes:
+      - shared:/shared
+    ulimits:
+      nofile:
+        soft: 64
+        hard: 64
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,sys; json.load(open('/shared/status.json')); sys.exit(0)"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  web:
+    image: ups-fd-lab:latest
+    command: ["python", "web/app.py"]
+    environment:
+      RECV_HOST: "receiver"
+      RECV_PORT: "9000"
+      CONTROL_FIFO: "/shared/control.fifo"
+      STATUS_FILE: "/shared/status.json"
+      WEB_PORT: "8000"
+      PROBE_TIMEOUT: "8.0"
+      PROBE_RETRY_INTERVAL: "0.5"
+    ports:
+      - "8000:8000"
+    volumes:
+      - shared:/shared
+    depends_on:
+      receiver:
+        condition: service_healthy
+
+volumes:
+  shared:

@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>机房 UPS · 文件描述符耗尽演练</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e; --blue:#0969da; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: var(--bg); color: #1f2328; }
+  header { background: #24292f; color: #fff; padding: 14px 22px; }
+  header h1 { margin: 0; font-size: 18px; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #b6c0ca; }
+  main { max-width: 1180px; margin: 18px auto; padding: 0 16px; display: grid;
+         grid-template-columns: 1fr 1fr; gap: 14px; }
+  .card { background: #fff; border: 1px solid var(--bd); border-radius: 8px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 15px; border-bottom: 1px solid var(--bd); padding-bottom: 8px; }
+  .full { grid-column: 1 / -1; }
+  button { border: 1px solid var(--bd); background: #f6f8fa; border-radius: 6px;
+           padding: 6px 12px; cursor: pointer; font-size: 13px; margin: 2px 4px 2px 0; }
+  button:hover { background: #eaeef2; }
+  button.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+  button.danger { background: var(--err); color: #fff; border-color: var(--err); }
+  button:disabled { opacity: .5; cursor: wait; }
+  input { padding: 5px 8px; border: 1px solid var(--bd); border-radius: 6px; font-size: 13px; width: 80px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #eaeef2; }
+  th { color: #57606a; font-weight: 600; }
+  .gauge { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .bar { flex: 1; height: 18px; background: #eaeef2; border-radius: 9px; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--ok); transition: width .3s, background .3s; }
+  .bar > div.warn { background: var(--warn); }
+  .bar > div.full { background: var(--err); }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; font-size: 13px; }
+  .kv b { color: #57606a; font-weight: 600; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .pill.connected, .pill.ok { background: #dafbe1; color: var(--ok); }
+  .pill.busy, .pill.warn { background: #fff8c5; color: var(--warn); }
+  .pill.timeout, .pill.error { background: #ffebe9; color: var(--err); }
+  .muted { color: #6e7781; font-size: 12px; }
+  .log { max-height: 240px; overflow: auto; font-family: ui-monospace, monospace; font-size: 12px;
+         background: #0d1117; color: #c9d1d9; border-radius: 6px; padding: 10px; }
+  .log .err { color: #ff7b72; } .log .ok { color: #7ee787; } .log .warn { color: #d29922; }
+  .attempts { margin: 4px 0 0; padding-left: 18px; font-size: 12px; color: #57606a; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+  label { font-size: 12.5px; color: #57606a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>机房 UPS 接收进程 · 文件描述符（RLIMIT_NOFILE）耗尽演练</h1>
+  <p>独立 TCP 接收进程 + Flask 驱动页 · 真实连接 / 真实文件占满 fd · 探针以收到本次读数 ACK 为接通</p>
+</header>
+
+<main>
+  <section class="card">
+    <h2>接收进程实时状态</h2>
+    <div class="gauge">
+      <span id="fd-text" class="muted">fd -/-</span>
+      <div class="bar"><div id="fd-bar" style="width:0%"></div></div>
+      <span id="spare-text" class="muted"></span>
+    </div>
+    <div class="kv">
+      <b>PID</b><span id="st-pid">-</span>
+      <b>RLIMIT_NOFILE</b><span id="st-limit">-</span>
+      <b>已连接设备</b><span id="st-devices">-</span>
+      <b>诊断文件句柄</b><span id="st-diag">-</span>
+      <b>reserve fd</b><span id="st-reserve">-</span>
+      <b>accept 实际失败次数</b><b id="st-accept-fail" style="color:var(--err)">-</b>
+      <b>busy 回报次数</b><span id="st-busy">-</span>
+      <b>accept 退避剩余</b><span id="st-backoff">-</span>
+      <b>进程已运行</b><span id="st-uptime">-</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>诊断文件开关（占用 / 释放真实 fd）</h2>
+    <p class="muted">每个诊断文件是接收进程里一个真实 open() 句柄。打开可占满名额，关闭即可腾出名额让原进程恢复接入。</p>
+    <div class="row">
+      <button class="primary" onclick="diag('open')">打开 1 个诊断文件</button>
+      <button class="danger" onclick="diag('close')">关闭 1 个诊断文件</button>
+    </div>
+    <div id="diag-msg" class="muted"></div>
+  </section>
+
+  <section class="card full">
+    <h2>样例设备连接（真实长连接，可反复上报电压）</h2>
+    <div class="row">
+      <label>新建 <input id="open-count" type="number" value="3" min="1" max="32"> 条</label>
+      <button class="primary" onclick="openDevices()">建立连接</button>
+      <button onclick="broadcast()">全部上报一次电压</button>
+      <label>电压 <input id="voltage" type="number" value="220.5" step="0.1"></label>
+    </div>
+    <table>
+      <thead><tr><th>设备 ID</th><th>来源</th><th>读数/ACK</th><th>最近电压</th><th>最近 ACK 耗时</th><th>最近错误</th><th></th></tr></thead>
+      <tbody id="dev-body"><tr><td colspan="7" class="muted">暂无连接</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
+    <h2>限时新连接探针</h2>
+    <div class="row">
+      <label>模式
+        <select id="probe-mode">
+          <option value="wait">wait（忙则重试，等空位直到超时）</option>
+          <option value="failfast">failfast（收到 busy / 拒绝立即结束）</option>
+        </select>
+      </label>
+      <label>限时(秒) <input id="probe-timeout" type="number" value="8" min="0.5" max="60" step="0.5"></label>
+      <label>重试间隔(秒) <input id="probe-retry" type="number" value="0.5" min="0.1" max="5" step="0.1"></label>
+      <button class="primary" onclick="startProbe()">发起探针</button>
+    </div>
+    <p class="muted">判定规则：收到本次读数的 <b>ACK 回执</b> → connected；收到 busy 或连接被拒 → busy/error；到期没有任何答复 → timeout。</p>
+    <table>
+      <thead><tr><th>探针</th><th>模式</th><th>结果</th><th>总耗时</th><th>尝试明细</th><th>时刻</th></tr></thead>
+      <tbody id="probe-body"><tr><td colspan="6" class="muted">暂无探针</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card full">
+    <h2>操作日志</h2>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+function log(msg, cls = "") {
+  const el = $("log");
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = new Date().toLocaleTimeString() + "  " + msg;
+  el.prepend(line);
+  while (el.childNodes.length > 120) el.removeChild(el.lastChild);
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, {headers: {"Content-Type": "application/json"}, ...opts});
+  return r.json();
+}
+function pill(v) { return `<span class="pill ${v}">${v}</span>`; }
+
+async function refresh() {
+  try {
+    const st = await api("/api/status");
+    if (!st || st.available === false) {
+      $("fd-text").textContent = "接收进程状态不可用（未启动？）"; return;
+    }
+    const pct = st.fd_limit ? Math.round(100 * st.open_fds / st.fd_limit) : 0;
+    $("fd-text").textContent = `fd ${st.open_fds}/${st.fd_limit}`;
+    const bar = $("fd-bar");
+    bar.style.width = pct + "%";
+    bar.className = pct >= 100 ? "full" : (pct >= 85 ? "warn" : "");
+    $("spare-text").textContent = `空位 ${st.spare_slots}（${pct}%）`;
+    $("st-pid").textContent = st.pid;
+    $("st-limit").textContent = st.fd_limit;
+    $("st-devices").textContent = st.devices;
+    $("st-diag").textContent = st.diag_open;
+    $("st-reserve").textContent = st.reserve_held ? "持有" : "未持有（刚被用于腾位）";
+    $("st-accept-fail").textContent = st.accept_failures;
+    $("st-busy").textContent = st.busy_sent;
+    $("st-backoff").textContent = st.backoff_remaining_ms + " ms";
+    $("st-uptime").textContent = st.uptime_s + " s";
+  } catch (e) { /* 轮询容错，下一秒继续 */ }
+
+  const devs = await api("/api/devices");
+  const tb = $("dev-body");
+  if (!devs.devices.length) {
+    tb.innerHTML = '<tr><td colspan="7" class="muted">暂无连接</td></tr>';
+  } else {
+    tb.innerHTML = devs.devices.map(d => `
+      <tr>
+        <td>${d.device}</td>
+        <td>${d.last_error ? pill("error") : pill("ok")} ${d.from_probe ? "探针转入" : "样例"}</td>
+        <td>${d.readings} / ${d.acks}</td>
+        <td>${d.last_voltage ?? "-"}</td>
+        <td>${d.last_ack_ms ?? "-"} ms</td>
+        <td class="muted">${d.last_error ?? ""}</td>
+        <td><button onclick="closeDevice('${d.device}')">断开</button></td>
+      </tr>`).join("");
+  }
+
+  const probes = await api("/api/probes");
+  const pb = $("probe-body");
+  if (!probes.probes.length) {
+    pb.innerHTML = '<tr><td colspan="6" class="muted">暂无探针</td></tr>';
+  } else {
+    pb.innerHTML = probes.probes.map(p => `
+      <tr>
+        <td>${p.probe_id}</td>
+        <td>${p.mode}</td>
+        <td>${pill(p.result)}</td>
+        <td><b>${p.elapsed_ms} ms</b>（限时 ${p.timeout_s}s）</td>
+        <td><ol class="attempts">${p.attempts.map(a =>
+          `<li>#${a.attempt} ${a.result}${a.elapsed_ms ? " · 累计 " + a.elapsed_ms + "ms" : ""}${a.reason ? " · " + a.reason : ""}${a.error ? " · " + a.error : ""}</li>`
+        ).join("")}</ol></td>
+        <td class="muted">${new Date(p.ts).toLocaleTimeString()}</td>
+      </tr>`).join("");
+  }
+}
+
+async function openDevices() {
+  const n = parseInt($("open-count").value, 10) || 1;
+  const r = await api("/api/devices/open", {method: "POST", body: JSON.stringify({count: n})});
+  r.opened.forEach(id => log("已建立设备连接 " + id, "ok"));
+  r.failed.forEach(f => log("连接失败 " + f.device + ": " + f.error, "err"));
+  refresh();
+}
+async function broadcast() {
+  const r = await api("/api/devices/readings/broadcast",
+    {method: "POST", body: JSON.stringify({voltage: parseFloat($("voltage").value)})});
+  log(`批量上报完成：${r.ok_count}/${r.total} 条收到 ACK`, r.ok ? "ok" : "err");
+  r.results.filter(x => !x.ok).forEach(x => log("设备 " + x.device + " 上报失败: " + x.error, "err"));
+  refresh();
+}
+async function closeDevice(id) {
+  await api(`/api/devices/${id}/close`, {method: "POST"});
+  log("已断开 " + id, "warn");
+  refresh();
+}
+async function diag(action) {
+  const r = await api(`/api/diag/${action}`, {method: "POST"});
+  if (r.ok) { log(`诊断文件已${action === "open" ? "打开" : "关闭"}，当前句柄数 ${r.status.diag_open}`, action === "open" ? "warn" : "ok"); }
+  else { log("诊断操作失败: " + r.error, "err"); }
+  $("diag-msg").textContent = r.ok ? JSON.stringify(r.stats ?? r.status) : r.error;
+  refresh();
+}
+async function startProbe() {
+  const body = {
+    mode: $("probe-mode").value,
+    timeout: parseFloat($("probe-timeout").value),
+    retry_interval: parseFloat($("probe-retry").value),
+  };
+  const r = await api("/api/probe", {method: "POST", body: JSON.stringify(body)});
+  log(`探针已发起（${body.mode}，限时 ${body.timeout}s）`);
+  refresh();
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

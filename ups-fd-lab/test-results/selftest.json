@@ -1,0 +1,115 @@
+{
+  "ts": 1796443750,
+  "total": 7,
+  "passed": 7,
+  "failed": 0,
+  "results": [
+    {
+      "step": "0-接收进程启动且 RLIMIT_NOFILE 生效",
+      "ok": true,
+      "detail": {
+        "ts": 1796443740511,
+        "pid": 1217,
+        "fd_limit": 24,
+        "open_fds": 12,
+        "spare_slots": 12,
+        "devices": 0,
+        "diag_open": 4,
+        "reserve_held": true,
+        "accept_failures": 0,
+        "busy_sent": 0,
+        "backoff_remaining_ms": 0,
+        "uptime_s": 0
+      }
+    },
+    {
+      "step": "1-fd 真实占满（spare_slots=0，且新连接已触发 busy）",
+      "ok": true,
+      "detail": {
+        "ts": 1796443740958,
+        "pid": 1217,
+        "fd_limit": 24,
+        "open_fds": 24,
+        "spare_slots": 0,
+        "devices": 12,
+        "diag_open": 5,
+        "reserve_held": false,
+        "accept_failures": 0,
+        "busy_sent": 1,
+        "backoff_remaining_ms": 0,
+        "uptime_s": 0,
+        "busy_seen_during_fill": true
+      }
+    },
+    {
+      "step": "2-满额时全部旧连接上报并收到 ACK",
+      "ok": true,
+      "detail": {
+        "ok_acks": 12,
+        "total": 12,
+        "bad": [],
+        "accept_failures": 0
+      }
+    },
+    {
+      "step": "3-满额新探针收到忙回报/拒绝（failfast）",
+      "ok": true,
+      "detail": {
+        "outcome": "error",
+        "elapsed_ms": 3003,
+        "attempts": [
+          "timed out"
+        ],
+        "busy_sent": 1,
+        "accept_failures": 0
+      }
+    },
+    {
+      "step": "4-满额期探针先 busy 重试，关诊断文件后在限时内接通",
+      "ok": true,
+      "detail": {
+        "connected": true,
+        "elapsed_ms": 5207,
+        "saw_busy_before_close": true,
+        "diag_closed_at_ms": 4806,
+        "attempts": [
+          {
+            "at_ms": 2002,
+            "result": "timeout"
+          },
+          {
+            "at_ms": 4405,
+            "result": "timeout"
+          },
+          {
+            "at_ms": 5207,
+            "result": "ack"
+          }
+        ],
+        "spare_after": 0,
+        "devices": 14
+      }
+    },
+    {
+      "step": "5-accept 失败有界且无忙循环（状态持续刷新、busy 已发出、退避生效）",
+      "ok": true,
+      "detail": {
+        "accept_failures": 0,
+        "failures_delta_1_2s": 0,
+        "busy_sent": 1,
+        "status_ts_advanced_ms": 802,
+        "backoff_remaining_ms": 0
+      }
+    },
+    {
+      "step": "6-恢复后探针新连接与旧连接均正常上报",
+      "ok": true,
+      "detail": {
+        "probe_ok": true,
+        "old_ok": true,
+        "devices": 14,
+        "spare_slots": 0
+      }
+    }
+  ]
+}
